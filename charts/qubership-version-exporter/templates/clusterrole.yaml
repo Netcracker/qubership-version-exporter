@@ -8,10 +8,14 @@ rules:
       - ""
     resources:
       - namespaces
+    verbs:
+      - 'list'
+  - apiGroups:
+      - ""
+    resources:
       - configmaps
       - secrets
     verbs:
       - 'get'
       - 'list'
-      - 'watch'
 {{- end }}

@@ -15,8 +15,10 @@ Qubership-version-exporter to an environment.
       * [ConfigMap collector parameters](#configmap-collector-parameters)
       * [SSH collector parameters](#ssh-collector-parameters)
   * [Deploy](#deploy)
+    * [Kubernetes permissions](#kubernetes-permissions)
     * [Manual deploy using Helm](#manual-deploy-using-helm)
       * [Installing the Chart](#installing-the-chart)
+    * [Verify permissions after installation or upgrade](#verify-permissions-after-installation-or-upgrade)
 
 ## Inventory
 
@@ -38,8 +40,10 @@ The exporter provides the types of collectors:
       * [ConfigMap collector parameters](#configmap-collector-parameters)
       * [SSH collector parameters](#ssh-collector-parameters)
   * [Deploy](#deploy)
+    * [Kubernetes permissions](#kubernetes-permissions)
     * [Manual deploy using Helm](#manual-deploy-using-helm)
       * [Installing the Chart](#installing-the-chart)
+    * [Verify permissions after installation or upgrade](#verify-permissions-after-installation-or-upgrade)
 
 #### General Flags
 
@@ -309,8 +313,8 @@ version_exporter:
 <!-- markdownlint-disable line-length -->
 | Field                              | Description                                                                                                                                                                                                                                   | Scheme            | Required |
 | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- | -------- |
-| defaults                           | Default values for configuration. Can be overridden in the resources section for each resource. Most of fields in this section are mandatory.                                                                                                  | object            | true     |
-| defaults.type                      | Type of k8s resource. Allowed values: `configmap`, secret.                                                                                                                                                                                      | string            | true     |
+| defaults                           | Default values for configuration. Can be overridden in the resources section for each resource. Most of fields in this section are mandatory.                                                                                                 | object            | true     |
+| defaults.type                      | Type of k8s resource. Allowed values: `configmap`, secret.                                                                                                                                                                                    | string            | true     |
 | defaults.namespaces                | Namespaces in which to search for resources. Use empty list to search in all namespaces.                                                                                                                                                      | list[string]      | true     |
 | defaults.resourceLabels            | Allows to search resources by k8s labels instead of names. If resourceLabels is not empty, the search is carried out by labels, and not by the name of the resource.                                                                          | map[string]string | true     |
 | defaults.metricName                | Name of new Prometheus metric.                                                                                                                                                                                                                | string            | true     |
@@ -321,7 +325,7 @@ version_exporter:
 | defaults.labels[N].valueRegexp     | Regular expression that will be used to find version information in values of fields in Data from found ConfigMap or Secret. Each labels item must contain either the keyRegexp or the valueRegexp, but not both.                             | string            | false    |
 | resources                          | Each resource must contain the name parameter. Other fields are optional and override values from defaults section. If resourceLabels is empty, resource will be searched by name. Configuration must contain at least one item in this list. | list[object]      | true     |
 | resources[N].name                  | Name of resource. If resourceLabels is NOT empty, name parameter will not be used to find resources.                                                                                                                                          | string            | true     |
-| resources[N].type                  | Override value from defaults section. Allowed values: `configmap`, secret.                                                                                                                                                                      | string            | false    |
+| resources[N].type                  | Override value from defaults section. Allowed values: `configmap`, secret.                                                                                                                                                                    | string            | false    |
 | resources[N].namespaces            | Override value from defaults section.                                                                                                                                                                                                         | list[string]      | false    |
 | resources[N].resourceLabels        | Override value from defaults section.                                                                                                                                                                                                         | map[string]string | false    |
 | resources[N].metricName            | Override value from defaults section.                                                                                                                                                                                                         | string            | false    |
@@ -456,7 +460,7 @@ version_exporter:
 <!-- markdownlint-disable line-length -->
 | Field                       | Description                                                                                                    | Scheme | Required |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------- | ------ | -------- |
-| host                        | SSH server hostname or ip to connect to. Must be unique.                                                      | string | true     |
+| host                        | SSH server hostname or ip to connect to. Must be unique.                                                       | string | true     |
 | port                        | Port number to connect to the server host.                                                                     | string | true     |
 | network                     | Network type to connect to the server host. ("tcp" is only supported)                                          | string | true     |
 | k8sCredentials.login.key    | Credentials for basic authentication. Secret key                                                               | string | true     |
@@ -536,6 +540,26 @@ ssh_collector:
 
 ## Deploy
 
+### Kubernetes permissions
+
+The chart binds a ClusterRole to the Version Exporter service account. All installations use the same rules.
+
+| Resource | Verbs | Purpose |
+| --- | --- | --- |
+| Namespaces | `list` | The ConfigMap collector lists namespaces before applying its namespace filter. |
+| ConfigMaps | `get`, `list` | The collector reads ConfigMaps by name or lists them by label. |
+| Secrets | `get`, `list` | The collector reads Secrets by name or label. HTTP, PostgreSQL, and SSH collectors read credentials by name. |
+
+**The service account can read the contents of every Secret in the cluster**, even with the default configuration
+that reads only ConfigMaps named `version`. Selecting namespaces or disabling a collector does not narrow these
+permissions. The chart grants them so collectors can read resources across namespaces and reload configuration
+without changing role bindings.
+
+When you upgrade from a chart that includes a Role and RoleBinding in the release namespace, Helm removes both.
+The chart no longer grants access to workloads, `get` on namespaces, or `watch` on namespaces, ConfigMaps, or Secrets.
+If other workloads share the service account, check whether they depend on those permissions before upgrading.
+Other bindings can still grant the removed permissions.
+
 ### Manual deploy using Helm
 
 This chart installs deployment of Qubership-version-exporter.
@@ -547,3 +571,41 @@ To install the chart with the release name `qubership-version-exporter`:
 ```bash
 helm install qubership-version-exporter charts/qubership-version-exporter
 ```
+
+### Verify permissions after installation or upgrade
+
+Run this Bash check after a fresh installation and again after upgrading an older release. Use a test cluster
+and an account that can impersonate the exporter's service account. Set `ns` to the release namespace and `other`
+to a different existing namespace. Replace `qubership-version-exporter` if you use a different service account.
+
+```bash
+(
+  set -e
+  ns=default
+  other=kube-public
+  sa="system:serviceaccount:$ns:qubership-version-exporter"
+
+  check_access() {
+    local expected="$1" actual
+    shift
+    actual=$(kubectl auth can-i "$@" --as="$sa") || [ "$actual" = no ]
+    printf '%s: expected %s, got %s\n' "$*" "$expected" "$actual"
+    [ "$actual" = "$expected" ]
+  }
+
+  check_access yes list namespaces
+  for resource in configmaps secrets; do
+    check_access yes get "$resource" -n "$other"
+    check_access yes list "$resource" -n "$other"
+    check_access no watch "$resource" -n "$other"
+  done
+  check_access no get "namespaces/$other"
+  check_access no watch namespaces
+  for resource in pods deployments.apps daemonsets.apps replicasets.apps statefulsets.apps; do
+    check_access no list "$resource" -n "$ns"
+  done
+)
+```
+
+The check stops at the first unexpected result. If an operation succeeds unexpectedly, inspect other bindings
+for the service account. These checks query authorization without reading Secret contents.

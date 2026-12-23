@@ -556,7 +556,10 @@ permissions. The chart grants them so collectors can read resources across names
 without changing role bindings.
 
 When you upgrade from a chart that includes a Role and RoleBinding in the release namespace, Helm removes both.
-The chart no longer grants access to workloads, `get` on namespaces, or `watch` on namespaces, ConfigMaps, or Secrets.
+In the release namespace, the chart no longer grants `get` or `list` on Pods, Services, Endpoints, PersistentVolumeClaims,
+Events, or ServiceAccounts. It also removes `get`, `list`, and `watch` on Deployments, DaemonSets, ReplicaSets, and
+StatefulSets. Across the cluster, it removes `get` on namespaces and `watch` on namespaces, ConfigMaps, and Secrets.
+
 If other workloads share the service account, check whether they depend on those permissions before upgrading.
 Other bindings can still grant the removed permissions.
 
@@ -575,15 +578,28 @@ helm install qubership-version-exporter charts/qubership-version-exporter
 ### Verify permissions after installation or upgrade
 
 Run this Bash check after a fresh installation and again after upgrading an older release. Use a test cluster
-and an account that can impersonate the exporter's service account. Set `ns` to the release namespace and `other`
-to a different existing namespace. Replace `qubership-version-exporter` if you use a different service account.
+and an account that can read the Deployment and ClusterRoleBinding and impersonate the exporter's service account.
+Set `ns` to the release namespace, `other` to a different existing namespace, and `name` to the name the chart
+assigns to both the Deployment and the ClusterRoleBinding.
+
+The check reads the service account from the Deployment and verifies that the binding includes it.
+If you override `versionExporter.serviceAccount.name`, the binding can refer to a different account.
+Resolve any mismatch before testing permissions.
 
 ```bash
 (
   set -e
   ns=default
   other=kube-public
-  sa="system:serviceaccount:$ns:qubership-version-exporter"
+  name=qubership-version-exporter
+  account=$(kubectl get deployment "$name" -n "$ns" -o jsonpath='{.spec.template.spec.serviceAccountName}')
+  subjects=$(kubectl get clusterrolebinding "$name" \
+    -o jsonpath='{range .subjects[*]}{.kind}{":"}{.namespace}{":"}{.name}{"\n"}{end}')
+  if [ -z "$account" ] || ! grep -Fxq "ServiceAccount:$ns:$account" <<< "$subjects"; then
+    echo "ClusterRoleBinding $name does not match the Deployment service account $ns/$account" >&2
+    exit 1
+  fi
+  sa="system:serviceaccount:$ns:$account"
 
   check_access() {
     local expected="$1" actual
